@@ -1,0 +1,186 @@
+#!/usr/bin/env zsh
+# tree.zsh - a pure-zsh implementation of the Linux `tree` command
+#
+# Run as a command:   chmod +x tree.zsh && ./tree.zsh [options] [dir ...]
+#                     (or put it on your PATH:  cp tree.zsh /usr/local/bin/tree)
+# Or source it:       source tree.zsh   (defines a `tree` shell function)
+#
+# Usage:    tree [-adfC] [-L level] [-I pattern] [--noreport] [directory ...]
+#
+#   -a            show hidden files
+#   -d            list directories only
+#   -f            print the full path prefix for each entry
+#   -C            colorize output (dirs blue, symlinks cyan, executables green)
+#   -L level      descend at most `level` directories deep
+#   -I pattern    do not list entries matching pattern (glob; use | for several)
+#   --noreport    omit the "N directories, M files" summary
+#   -h, --help    show this help
+
+zmodload -F zsh/stat b:zstat 2>/dev/null
+
+__tree_usage() {
+  print -r -- 'usage: tree [-adfC] [-L level] [-I pattern] [--noreport] [directory ...]'
+  print -r -- '  -a  all files    -d  directories only    -f  full paths    -C  color'
+  print -r -- '  -L level  max depth    -I pattern  exclude (glob, "|" separated)'
+  print -r -- '  --noreport  no summary line'
+}
+
+__tree_walk() {
+  emulate -L zsh
+  setopt null_glob extended_glob
+
+  local dir=${1%/} prefix=$2 depth=$3
+  local -a raw entries
+  local e p path conn ext label col rst=$'\e[0m' ign
+  local -a target
+
+  [[ -z $dir ]] && dir=/   # root directory case
+
+  if (( __tree_all )); then
+    raw=( "${dir%/}"/*(DN:t) )
+  else
+    raw=( "${dir%/}"/*(N:t) )
+  fi
+
+  # Filter entries (-I patterns, -d)
+  for e in $raw; do
+    path=${dir%/}/$e
+    ign=0
+    for p in $__tree_ignores; do
+      [[ $e == ${~p} ]] && { ign=1; break }
+    done
+    (( ign )) && continue
+    if (( __tree_dirsonly )) && ! [[ -d $path && ! -L $path ]]; then
+      continue
+    fi
+    entries+=( $e )
+  done
+
+  local n=${#entries} i=0
+  for e in $entries; do
+    (( i++ ))
+    path=${dir%/}/$e
+
+    if (( i == n )); then
+      conn='└── '; ext='    '
+    else
+      conn='├── '; ext='│   '
+    fi
+
+    label=$e
+    (( __tree_full )) && label=$path
+
+    if (( __tree_color )); then
+      if [[ -L $path ]]; then col=$'\e[1;36m'
+      elif [[ -d $path ]]; then col=$'\e[1;34m'
+      elif [[ -x $path ]]; then col=$'\e[1;32m'
+      else col=''
+      fi
+      [[ -n $col ]] && label="${col}${label}${rst}"
+    fi
+
+    if [[ -L $path ]]; then
+      zstat -A target +link -- "$path" 2>/dev/null
+      label+=" -> ${target[1]}"
+    fi
+
+    print -r -- "${prefix}${conn}${label}"
+
+    if [[ -d $path && ! -L $path ]]; then
+      (( __tree_ndirs++ ))
+      if (( __tree_maxdepth == 0 || depth < __tree_maxdepth )); then
+        __tree_walk "$path" "${prefix}${ext}" $(( depth + 1 ))
+      fi
+    else
+      (( __tree_nfiles++ ))
+    fi
+  done
+}
+
+tree() {
+  emulate -L zsh
+  setopt null_glob extended_glob
+
+  typeset -g __tree_all=0 __tree_dirsonly=0 __tree_full=0 __tree_color=0
+  typeset -g __tree_maxdepth=0 __tree_ndirs=0 __tree_nfiles=0
+  typeset -ga __tree_ignores
+  __tree_ignores=()
+
+  local report=1 arg opt val
+  local -a roots
+
+  while (( $# )); do
+    case $1 in
+      --noreport) report=0; shift ;;
+      --help)     __tree_usage; return 0 ;;
+      --)         shift; roots+=( "$@" ); break ;;
+      -?*)
+        arg=${1#-}; shift
+        while [[ -n $arg ]]; do
+          opt=${arg[1]}; arg=${arg[2,-1]}
+          case $opt in
+            a) __tree_all=1 ;;
+            d) __tree_dirsonly=1 ;;
+            f) __tree_full=1 ;;
+            C) __tree_color=1 ;;
+            h) __tree_usage; return 0 ;;
+            L|I)
+              if [[ -n $arg ]]; then val=$arg; arg=''
+              elif (( $# )); then val=$1; shift
+              else print -u2 "tree: option -$opt requires an argument"; return 1
+              fi
+              if [[ $opt == L ]]; then
+                if [[ $val != <1-> ]]; then
+                  print -u2 "tree: Invalid level, must be a positive integer: $val"
+                  return 1
+                fi
+                __tree_maxdepth=$val
+              else
+                __tree_ignores+=( ${(s:|:)val} )
+              fi
+              ;;
+            *) print -u2 "tree: Invalid argument -$opt"; __tree_usage >&2; return 1 ;;
+          esac
+        done
+        ;;
+      *) roots+=( "$1" ); shift ;;
+    esac
+  done
+
+  (( ${#roots} )) || roots=( . )
+
+  local root label rc=0 reset=$'\e[0m'
+  for root in $roots; do
+    if [[ ! -d $root ]]; then
+      print -r -- "$root [error opening dir]"
+      rc=2
+      continue
+    fi
+    label=$root
+    (( __tree_color )) && label=$'\e[1;34m'"$root"$reset
+    print -r -- "$label"
+    __tree_walk "$root" "" 1
+  done
+
+  if (( report )); then
+    local d="directories" f="files"
+    (( __tree_ndirs == 1 )) && d="directory"
+    (( __tree_nfiles == 1 )) && f="file"
+    print
+    if (( __tree_dirsonly )); then
+      print -r -- "$__tree_ndirs $d"
+    else
+      print -r -- "$__tree_ndirs $d, $__tree_nfiles $f"
+    fi
+  fi
+
+  unset __tree_all __tree_dirsonly __tree_full __tree_color __tree_maxdepth \
+        __tree_ndirs __tree_nfiles __tree_ignores
+  return $rc
+}
+
+# When executed as a script (not sourced), run it with the given arguments.
+if [[ $ZSH_EVAL_CONTEXT != *:file* ]]; then
+  tree "$@"
+  exit $?
+fi
